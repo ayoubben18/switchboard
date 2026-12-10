@@ -38,6 +38,10 @@ struct Service: Codable, Identifiable, Hashable {
     var stopSignal: String?
     /// How long to wait for the first port before reporting a problem.
     var readySeconds: Int?
+    /// Whether each git worktree runs its own copy. Default: processes do, containers are shared.
+    var perWorktree: Bool?
+
+    var runsPerWorktree: Bool { perWorktree ?? (kind == .process) }
 }
 
 struct AppEntry: Codable, Identifiable, Hashable {
@@ -48,7 +52,13 @@ struct AppEntry: Codable, Identifiable, Hashable {
     /// The port "Open" goes to.
     var openPort: Int?
     var services: [Service]
+    /// Whether Switchboard lists the folder's git worktrees under it. Default: yes.
+    var worktrees: Bool?
+    /// Set only on a worktree, which Switchboard finds by itself and never saves.
+    var parentId: String?
+    var branch: String?
 
+    var isWorktree: Bool { parentId != nil }
     var expandedFolder: String { (folder as NSString).expandingTildeInPath }
     func workDir(_ s: Service) -> String {
         guard let d = s.dir, !d.isEmpty else { return expandedFolder }
@@ -174,6 +184,91 @@ func inside(_ path: String?, _ folder: String) -> Bool {
 }
 
 func groupAlive(_ pgid: Int32) -> Bool { pgid > 1 && kill(-pgid, 0) == 0 }
+func alive(_ pid: Int32) -> Bool { pid > 1 && kill(pid, 0) == 0 }
+
+/// Switchboard's own process group, which it never signals.
+let selfGroup = getpgrp()
+
+// MARK: - Worktrees
+
+/// The other git worktrees of an app's folder, each as an app of its own that runs the services
+/// marked per-worktree. Their ports are not declared: a worktree may move them (Hub's HUB_SLOT
+/// adds 10 per slot), so they are found from what listens inside the worktree's folder.
+/// A git that runs without asking for anything. /usr/bin/git is only a stub until the developer
+/// tools are installed, and calling it then opens an install prompt, so it is used only when
+/// xcode-select finds them. No git at all is fine: there are simply no worktrees.
+let gitPath: String? = {
+    let fm = FileManager.default
+    for p in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] where fm.isExecutableFile(atPath: p) { return p }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+    p.arguments = ["-p"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    p.waitUntilExit()
+    return p.terminationStatus == 0 ? "/usr/bin/git" : nil
+}()
+
+/// Whether the folder is inside a git checkout: it, or a folder above it, has a .git.
+func inGitCheckout(_ folder: String) -> Bool {
+    var dir = folder
+    while dir.count > 1 {
+        if FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(".git")) { return true }
+        dir = (dir as NSString).deletingLastPathComponent
+    }
+    return false
+}
+
+func findWorktrees(_ a: AppEntry) -> [AppEntry] {
+    guard a.worktrees != false, !a.isWorktree else { return [] }
+    let folder = a.expandedFolder
+    guard FileManager.default.fileExists(atPath: folder), inGitCheckout(folder), let git = gitPath else { return [] }
+    var out: [AppEntry] = []
+    var path: String?, branch: String?, root: String?
+    func flush() {
+        defer { path = nil; branch = nil }
+        guard let top = path else { return }
+        // The first entry is the main checkout. The app's folder may sit below its top.
+        guard let r = root else { root = top; return }
+        guard inside(folder, r) else { return }
+        let p = top + String(folder.dropFirst(r.count))
+        guard p != folder, FileManager.default.fileExists(atPath: p) else { return }
+        let services = a.services.filter(\.runsPerWorktree).map { s -> Service in
+            var s = s
+            s.ports = []
+            return s
+        }
+        guard !services.isEmpty else { return }
+        let dirName = (p as NSString).lastPathComponent
+        out.append(AppEntry(id: "\(a.id)@\(dirName)", name: a.name, folder: p, notes: "", openPort: nil,
+                            services: services, worktrees: false, parentId: a.id, branch: branch ?? dirName))
+    }
+    for line in run(git, ["-C", folder, "worktree", "list", "--porcelain"]).split(separator: "\n", omittingEmptySubsequences: false) {
+        if line.hasPrefix("worktree ") { flush(); path = String(line.dropFirst(9)) }
+        else if line.hasPrefix("branch ") { branch = String(line.dropFirst(7)).replacingOccurrences(of: "refs/heads/", with: "") }
+        else if line == "prunable" || line.hasPrefix("prunable ") { path = nil }
+    }
+    flush()
+    return out.sorted { $0.branch ?? "" < $1.branch ?? "" }
+}
+
+/// Labels a worktree's live ports from the main checkout's declared ports, by the one offset
+/// that explains the most of them (Hub slot 1: 3010 is Web, 4010 is API).
+func guessPorts(live: [Int], declared: [PortSpec]) -> [PortSpec] {
+    guard !declared.isEmpty else { return live.map { PortSpec(port: $0, label: "found") } }
+    var votes: [Int: Int] = [:]
+    for p in live { for d in declared { votes[p - d.port, default: 0] += 1 } }
+    let best = votes.filter { $0.value > 1 || live.count == 1 }.max { ($0.value, -abs($0.key)) < ($1.value, -abs($1.key)) }?.key
+    return live.map { p in
+        if let off = best, let d = declared.first(where: { $0.port + off == p }) {
+            var s = d
+            s.port = p
+            return s
+        }
+        return PortSpec(port: p, label: "found")
+    }
+}
 
 // MARK: - Spawning
 
@@ -238,10 +333,14 @@ struct ServiceState {
     var ports: [Int] = []          // every port this service listens on right now
     var pids: [Int32] = []
     var groups: [Int32] = []       // process groups that belong to it
+    /// Processes that belong to it inside a group shared with something else (a script that
+    /// started servers in several folders, say). Stop ends these one by one, never the group.
+    var loose: [Int32] = []
     var uptime: TimeInterval?
     var startedHere = false
     var error: String?
     var conflicts: [String] = []   // "Port 3000 is in use by Hub (node)."
+    var conflictPorts: [Int] = []  // the ports behind those lines
 }
 
 // MARK: - Controller
@@ -251,10 +350,13 @@ final class Controller: ObservableObject {
     @Published var apps: [AppEntry] = Store.load()
     @Published var states: [String: ServiceState] = [:]
     @Published var selection: String?
+    /// Each app's git worktrees, found on every refresh. Keyed by the app's id.
+    @Published var worktrees: [String: [AppEntry]] = [:]
     private var owned: [String: Int32] = [:]     // service key -> pgid we started
     private var busy: Set<String> = []
     private var timer: Timer?
     private var refreshing = false
+    private var lastTreeScan = Date.distantPast
 
     init() {
         selection = apps.first?.id
@@ -273,24 +375,48 @@ final class Controller: ObservableObject {
                 st.contains { $0.phase == .starting || $0.phase == .stopping },
                 st.contains { $0.error != nil })
     }
-    var runningApps: Int { apps.filter { summary($0).running > 0 }.count }
+    var runningApps: Int { entries.filter { summary($0).running > 0 }.count }
+
+    /// Every app followed by its worktrees.
+    var entries: [AppEntry] { apps.flatMap { [$0] + (worktrees[$0.id] ?? []) } }
+    func entry(_ id: String?) -> AppEntry? { entries.first { $0.id == id } }
+    func parent(of a: AppEntry) -> AppEntry? { a.parentId.flatMap { p in apps.first { $0.id == p } } }
+
+    /// The page to open: the declared one, or for a worktree the lowest live port of its services.
+    func openURL(_ a: AppEntry) -> URL? {
+        if let u = a.openURL { return u }
+        guard a.isWorktree else { return nil }
+        let live = a.services.flatMap { state(a, $0).ports }
+        return live.min().map { url(PortSpec(port: $0, label: "")) }
+    }
 
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
         let apps = self.apps, owned = self.owned
+        // Worktrees change rarely: look again every 10 seconds, or at once after an edit.
+        let rescan = Date().timeIntervalSince(lastTreeScan) >= 10
+        if rescan { lastTreeScan = Date() }
+        let known = self.worktrees
         Task.detached {
+            let trees = rescan
+                ? Dictionary(uniqueKeysWithValues: apps.map { ($0.id, findWorktrees($0)) }.filter { !$0.1.isEmpty })
+                : known.filter { k, _ in apps.contains { $0.id == k } }
+            let all = apps.flatMap { [$0] + (trees[$0.id] ?? []) }
             let snap = takeSnapshot()
-            let result = Controller.attribute(apps: apps, owned: owned, snap: snap)
+            let result = Controller.attribute(apps: all, owned: owned, snap: snap)
             await MainActor.run {
                 self.refreshing = false
+                if self.worktrees != trees { self.worktrees = trees }
                 for (key, s) in result {
                     var cur = self.states[key] ?? ServiceState()
                     cur.ports = s.ports
                     cur.pids = s.pids
                     cur.groups = s.groups
+                    cur.loose = s.loose
                     cur.uptime = s.uptime
                     cur.conflicts = s.conflicts
+                    cur.conflictPorts = s.conflictPorts
                     if !self.busy.contains(key) {
                         cur.phase = s.phase
                         if s.phase == .stopped { cur.startedHere = false }
@@ -305,10 +431,42 @@ final class Controller: ObservableObject {
     nonisolated static func attribute(apps: [AppEntry], owned: [String: Int32], snap: Snapshot) -> [String: ServiceState] {
         var out: [String: ServiceState] = [:]
         let byPort = Dictionary(grouping: snap.listeners, by: \.port)
-        func appName(for cwd: String?) -> String? { apps.first { inside(cwd, $0.expandedFolder) }?.name }
+        // The app whose folder holds a path most closely, so a worktree nested in its main
+        // checkout (say .claude/worktrees/x) belongs to the worktree, not the main app.
+        func owner(_ path: String?) -> AppEntry? {
+            apps.filter { inside(path, $0.expandedFolder) }.max { $0.expandedFolder.count < $1.expandedFolder.count }
+        }
+        func appName(for cwd: String?) -> String? {
+            owner(cwd).map { o in o.branch.map { "\(o.name) on \($0)" } ?? o.name }
+        }
 
         for a in apps {
-            let folder = a.expandedFolder
+            func ours(_ cwd: String?) -> Bool { owner(cwd)?.id == a.id }
+            // Processes are also found by folder: every process group listening from inside this
+            // app's folder (and not a worktree's) belongs to it, on whatever port, whether it was
+            // started here or typed in a terminal. A worktree has no declared ports, so this is
+            // how its servers are found at all. Each group goes to the service it most likely is.
+            var found: [String: Set<Int32>] = [:]
+            var looseFound: [String: Set<Int32>] = [:]
+            do {
+                let procs = a.services.filter { $0.kind == .process }
+                // One decision per process group, so a dev server with several ports (turbo's
+                // web, api and browser) stays in one service.
+                let mine = Dictionary(grouping: snap.listeners.filter { ours(snap.cwd[$0.pid]) }) { snap.pgid[$0.pid] ?? 0 }
+                for (g, ls) in mine where g > 1 {
+                    let ports = Set(ls.map(\.port))
+                    let s = procs.first { owned[key(a, $0)] == g }
+                        ?? procs.first { $0.ports.contains { ports.contains($0.port) } }
+                        ?? procs.first { s in (s.dir ?? "").isEmpty == false && ls.contains { l in inside(snap.cwd[l.pid], a.workDir(s)) } }
+                        ?? procs.first
+                    guard let s else { continue }
+                    // A group whose listeners all run from here is this app's. One that also has
+                    // listeners elsewhere (or is Switchboard's own) is not: take only our processes.
+                    let shared = g == selfGroup || snap.listeners.contains { snap.pgid[$0.pid] == g && !ours(snap.cwd[$0.pid]) }
+                    if shared { looseFound[s.id, default: []].formUnion(ls.map(\.pid)) }
+                    else { found[s.id, default: []].insert(g) }
+                }
+            }
             for s in a.services {
                 let key = key(a, s)
                 var st = ServiceState()
@@ -319,28 +477,32 @@ final class Controller: ObservableObject {
                     out[key] = st
                     continue
                 }
-                var groups = Set<Int32>()
+                var groups = found[s.id] ?? []
+                let loose = looseFound[s.id] ?? []
                 if let g = owned[key], groupAlive(g) { groups.insert(g) }
                 var foreign: [(Int, String)] = []
                 for port in declared {
                     for l in byPort[port] ?? [] {
-                        if groups.contains(snap.pgid[l.pid] ?? -1) { continue }
-                        if inside(snap.cwd[l.pid], folder) {
-                            if let g = snap.pgid[l.pid], g > 1 { groups.insert(g) }
+                        if groups.contains(snap.pgid[l.pid] ?? -1) || loose.contains(l.pid) { continue }
+                        if ours(snap.cwd[l.pid]) {
+                            if let g = snap.pgid[l.pid], g > 1, g != selfGroup { groups.insert(g) }
                         } else {
                             let who = appName(for: snap.cwd[l.pid]).map { "\($0) (\(l.command))" } ?? "\(l.command), PID \(l.pid)"
                             foreign.append((port, "Port \(port) is in use by \(who)."))
                         }
                     }
                 }
-                let pidSet = Set(snap.pgid.filter { groups.contains($0.value) }.map(\.key))
+                let pidSet = Set(snap.pgid.filter { groups.contains($0.value) }.map(\.key)).union(loose)
                 st.groups = Array(groups).sorted()
+                st.loose = Array(loose).sorted()
                 st.pids = Array(pidSet).sorted()
                 st.ports = Array(Set(snap.listeners.filter { pidSet.contains($0.pid) }.map(\.port))).sorted()
                 st.uptime = st.groups.compactMap { snap.etime[$0] }.max() ?? st.pids.compactMap { snap.etime[$0] }.max()
-                st.phase = groups.isEmpty ? .stopped : .running
+                st.phase = pidSet.isEmpty ? .stopped : .running
                 // A port held by someone else matters only if this service does not hold it too.
-                st.conflicts = foreign.filter { !st.ports.contains($0.0) }.map(\.1)
+                let blocking = foreign.filter { !st.ports.contains($0.0) }
+                st.conflicts = blocking.map(\.1)
+                st.conflictPorts = Array(Set(blocking.map(\.0))).sorted()
                 out[key] = st
             }
         }
@@ -378,6 +540,7 @@ final class Controller: ObservableObject {
         appendLog(log, "\n== \(stamp)  Starting: \(s.command)\n   in \(dir)\n\n")
         let env = baseEnv(s), ports = s.ports.map(\.port), wait = TimeInterval(s.readySeconds ?? 60)
         let command = s.command
+        let byFolder = a.isWorktree && s.kind == .process
 
         var error: String?
         var pgid: Int32?
@@ -416,9 +579,11 @@ final class Controller: ObservableObject {
                 while Date() < deadline {
                     let snap = takeSnapshot()
                     if snap.listeners.contains(where: { ports.contains($0.port) }) { return true }
+                    // A worktree has no declared ports: it is up once something listens from its folder.
+                    if byFolder, snap.listeners.contains(where: { inside(snap.cwd[$0.pid], dir) }) { return true }
                     if let g {
                         if !groupAlive(g) { return false }
-                        if ports.isEmpty { return true }
+                        if ports.isEmpty && !byFolder { return true }
                     }
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 }
@@ -426,6 +591,7 @@ final class Controller: ObservableObject {
             }.value
             if !up {
                 if let g, !groupAlive(g) { error = "It stopped before it was ready. See the log." }
+                else if byFolder { error = "Nothing listens from this worktree after \(Int(wait)) seconds. It may still be starting. See the log." }
                 else { error = "Nothing listens on port \(ports.map(String.init).joined(separator: ", ")) after \(Int(wait)) seconds. It may still be starting. See the log." }
             }
         }
@@ -454,16 +620,18 @@ final class Controller: ObservableObject {
         } else {
             var groups = Set(state(a, s).groups)
             if let g = owned[key] { groups.insert(g) }
-            let mine = getpgrp()
-            let targets = groups.filter { $0 > 1 && $0 != mine }
+            let targets = groups.filter { $0 > 1 && $0 != selfGroup }
+            let loose = state(a, s).loose.filter { $0 > 1 && $0 != getpid() }
             let sig = s.stopSignal?.uppercased() == "INT" ? SIGINT : SIGTERM
             await Task.detached {
                 for g in targets { kill(-g, sig) }
+                for p in loose { kill(p, sig) }
                 let deadline = Date().addingTimeInterval(sig == SIGINT ? 15 : 6)
-                while Date() < deadline, targets.contains(where: groupAlive) {
+                while Date() < deadline, targets.contains(where: groupAlive) || loose.contains(where: alive) {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
                 for g in targets where groupAlive(g) { kill(-g, SIGKILL) }
+                for p in loose where alive(p) { kill(p, SIGKILL) }
             }.value
             owned[key] = nil
         }
@@ -481,14 +649,34 @@ final class Controller: ObservableObject {
         for s in a.services {
             if !(await start(a, s)) { return }
         }
-        if open, let u = a.openURL { NSWorkspace.shared.open(u) }
+        if open {
+            if a.isWorktree { refresh(); try? await Task.sleep(nanoseconds: 1_500_000_000) }
+            if let u = openURL(a) { NSWorkspace.shared.open(u) }
+        }
     }
 
     func stopAll(_ a: AppEntry) async {
         for s in a.services.reversed() where state(a, s).phase != .stopped { await stop(a, s) }
     }
 
-    func stopEverything() async { for a in apps { await stopAll(a) } }
+    func stopEverything() async { for a in entries { await stopAll(a) } }
+
+    /// The service that holds a port right now, if Switchboard knows it.
+    func holder(of port: Int) -> (app: AppEntry, service: Service)? {
+        for a in entries { for s in a.services where state(a, s).ports.contains(port) { return (a, s) } }
+        return nil
+    }
+
+    /// Stops whatever holds this service's ports, then starts it.
+    func freeAndStart(_ a: AppEntry, _ s: Service) async {
+        for port in state(a, s).conflictPorts {
+            if let h = holder(of: port) { await stop(h.app, h.service) }
+        }
+        refresh()
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        set(Self.key(a, s)) { $0.conflicts = []; $0.conflictPorts = [] }
+        await start(a, s)
+    }
 
     // MARK: Editing
 
@@ -496,6 +684,7 @@ final class Controller: ObservableObject {
         if let old, let i = apps.firstIndex(where: { $0.id == old.id }) { apps[i] = new } else { apps.append(new) }
         Store.save(apps)
         selection = new.id
+        lastTreeScan = .distantPast
         refresh()
     }
 

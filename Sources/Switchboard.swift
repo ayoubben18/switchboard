@@ -722,49 +722,146 @@ func color(_ s: ServiceState) -> Color {
 
 struct EditTarget: Identifiable { let id = UUID(); let app: AppEntry? }
 
+typealias Summary = (running: Int, total: Int, busy: Bool, error: Bool)
+
+func summaryColor(_ sum: Summary) -> Color {
+    sum.busy ? .orange : sum.running == sum.total ? .green : sum.running > 0 ? .yellow : sum.error ? .red : Color.secondary.opacity(0.35)
+}
+
+func summaryText(_ sum: Summary) -> String {
+    if sum.busy { return "Working…" }
+    if sum.running == 0 { return sum.error ? "Exited with an error" : "Stopped" }
+    if sum.running == sum.total { return sum.total == 1 ? "Running" : "All \(sum.total) running" }
+    return "\(sum.running) of \(sum.total) running"
+}
+
+/// How a project is named in messages: "Hub", or "Hub on feat/grant-hunting".
+func label(_ a: AppEntry) -> String { a.branch.map { "\(a.name) on \($0)" } ?? a.name }
+
+/// The detail pane shows the selected project, or the Add project form.
+let addId = "__add__"
+
+// MARK: Sidebar
+
 struct ContentView: View {
     @EnvironmentObject var c: Controller
     @State private var editing: EditTarget?
+    /// Projects whose stopped worktrees are shown. Running ones always show.
+    @State private var showStopped: Set<String> = []
 
     var body: some View {
         NavigationSplitView {
             List(selection: $c.selection) {
-                ForEach(c.apps) { a in
-                    let sum = c.summary(a)
-                    HStack(spacing: 10) {
-                        Dot(color: sum.busy ? .orange : sum.running == sum.total ? .green : sum.running > 0 ? .yellow : sum.error ? .red : Color.secondary.opacity(0.35))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(a.name).font(.body.weight(.medium))
-                            Text(sum.running == 0 ? "Stopped" : sum.total == 1 ? "Running" : "\(sum.running) of \(sum.total) running")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                Section("Projects") {
+                    ForEach(c.apps) { a in
+                        ProjectRow(app: a).tag(a.id)
+                            .contextMenu {
+                                Button("Start all") { Task { await c.startAll(a) } }
+                                Button("Stop all") { Task { await c.stopAll(a) } }
+                                Button("Edit…") { editing = EditTarget(app: a) }
+                            }
+                        worktreeRows(a)
                     }
-                    .padding(.vertical, 3)
-                    .tag(a.id)
-                    .contextMenu {
-                        Button("Start all") { Task { await c.startAll(a) } }
-                        Button("Stop all") { Task { await c.stopAll(a) } }
-                        Button("Edit…") { editing = EditTarget(app: a) }
+                    if c.selection == addId {
+                        Label("New project", systemImage: "plus.circle").foregroundStyle(.secondary).italic().tag(addId)
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 210, ideal: 230)
-            .toolbar {
-                ToolbarItem {
-                    Button { editing = EditTarget(app: nil) } label: { Label("Add an app", systemImage: "plus") }
+            .safeAreaInset(edge: .bottom) {
+                Button { c.selection = addId } label: {
+                    Label("Add project", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .buttonStyle(.borderless)
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .overlay(alignment: .top) { Divider() }
             }
+            .navigationSplitViewColumnWidth(min: 220, ideal: 240)
         } detail: {
-            if let id = c.selection, let a = c.apps.first(where: { $0.id == id }) {
-                AppDetail(app: a, edit: { editing = EditTarget(app: a) }).id(a.id)
+            if c.selection == addId {
+                AddView()
+            } else if let a = c.entry(c.selection) {
+                AppDetail(app: a, edit: { editing = EditTarget(app: c.parent(of: a) ?? a) }).id(a.id)
             } else {
-                Text("Add an app with the + button.").foregroundStyle(.secondary)
+                VStack(spacing: 12) {
+                    Text("Choose a project, or add one.").foregroundStyle(.secondary)
+                    Button { c.selection = addId } label: { Label("Add project", systemImage: "plus") }
+                }
             }
         }
         .sheet(item: $editing) { t in EditView(original: t.app) }
-        .frame(minWidth: 860, minHeight: 420)
+        .frame(minWidth: 860, minHeight: 480)
+    }
+
+    @ViewBuilder func worktreeRows(_ a: AppEntry) -> some View {
+        let trees = c.worktrees[a.id] ?? []
+        let quiet = trees.filter { c.summary($0).running == 0 && !c.summary($0).busy && c.selection != $0.id }
+        let open = showStopped.contains(a.id)
+        // Running ones, then the toggle, then (when open) the stopped ones below it.
+        ForEach(trees.filter { !quiet.contains($0) }) { w in worktreeRow(w) }
+        if !quiet.isEmpty {
+            Button {
+                if open { showStopped.remove(a.id) } else { showStopped.insert(a.id) }
+            } label: {
+                Label(open ? "Hide stopped worktrees" : "\(quiet.count) stopped worktree\(quiet.count == 1 ? "" : "s")",
+                      systemImage: open ? "chevron.up" : "chevron.down")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 22)
+            .selectionDisabled()
+        }
+        if open { ForEach(quiet) { w in worktreeRow(w) } }
+    }
+
+    func worktreeRow(_ w: AppEntry) -> some View {
+        ProjectRow(app: w).tag(w.id)
+            .contextMenu {
+                Button("Start") { Task { await c.startAll(w) } }
+                Button("Stop") { Task { await c.stopAll(w) } }
+            }
     }
 }
+
+struct ProjectRow: View {
+    @EnvironmentObject var c: Controller
+    let app: AppEntry
+
+    var body: some View {
+        let sum = c.summary(app)
+        // A stopped worktree that would clash says so on its own page, not as one of many triangles.
+        let warn = !app.isWorktree && app.services.contains { !c.state(app, $0).conflicts.isEmpty }
+        HStack(spacing: 8) {
+            if app.isWorktree {
+                Image(systemName: "arrow.triangle.branch").font(.caption).foregroundStyle(.secondary)
+            }
+            Dot(color: summaryColor(sum))
+            VStack(alignment: .leading, spacing: 1) {
+                if let b = app.branch {
+                    Text(b).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text(app.name).font(.body.weight(.medium)).lineLimit(1)
+                }
+                Text(outsideText(sum)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if warn {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help(app.services.flatMap { c.state(app, $0).conflicts }.joined(separator: " "))
+            }
+        }
+        .padding(.vertical, 3)
+        .padding(.leading, app.isWorktree ? 10 : 0)
+    }
+
+    func outsideText(_ sum: Summary) -> String {
+        let states = app.services.map { c.state(app, $0) }
+        if sum.total == 1, sum.running == 1, let s = states.first, !s.startedHere { return "Running, started outside Switchboard" }
+        return summaryText(sum)
+    }
+}
+
+// MARK: Project
 
 struct AppDetail: View {
     @EnvironmentObject var c: Controller
@@ -776,52 +873,109 @@ struct AppDetail: View {
         let sum = c.summary(app)
         GeometryReader { geo in
         ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.name).font(.title2.weight(.semibold))
-                    Text(shortPath(app.expandedFolder)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                Spacer()
-                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.expandedFolder)]) } label: { Label("Finder", systemImage: "folder") }
-                Button {
-                    NSWorkspace.shared.open([URL(fileURLWithPath: app.expandedFolder)], withApplicationAt: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"), configuration: NSWorkspace.OpenConfiguration())
-                } label: { Label("Terminal", systemImage: "terminal") }
-                Button("Edit…", action: edit)
-            }
-            if !app.notes.isEmpty { Text(app.notes).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-
-            HStack(spacing: 8) {
-                if sum.running < sum.total {
-                    Button { Task { await c.startAll(app) } } label: { Label(sum.running == 0 ? "Start" : "Start the rest", systemImage: "play.fill") }
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                }
-                if sum.running > 0 {
-                    Button { Task { await c.stopAll(app) } } label: { Label(sum.total == 1 ? "Stop" : "Stop all", systemImage: "stop.fill") }
-                        .keyboardShortcut(".", modifiers: .command)
-                    Button { Task { await c.stopAll(app); await c.startAll(app, open: false) } } label: { Label("Restart", systemImage: "arrow.clockwise") }
-                }
-                if sum.running > 0, let u = app.openURL {
-                    Button { NSWorkspace.shared.open(u) } label: { Label("Open localhost:" + String(u.port ?? 0), systemImage: "safari") }
-                        .keyboardShortcut("o", modifiers: .command)
+        VStack(alignment: .leading, spacing: 16) {
+            header
+            actions(sum)
+            if let parent = c.parent(of: app) { SharedLine(parent: parent) }
+            VStack(spacing: 0) {
+                ForEach(Array(app.services.enumerated()), id: \.element.id) { i, s in
+                    if i > 0 { Divider() }
+                    ServiceRow(app: app, service: s, logSelected: logService == s.id, showLog: { logService = s.id })
                 }
             }
-            .controlSize(.large)
-            .disabled(sum.busy)
-
-            VStack(spacing: 8) {
-                ForEach(app.services) { s in ServiceRow(app: app, service: s, showLog: { logService = s.id }) }
-            }
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor)))
 
             LogPanel(app: app, selected: $logService)
-                .frame(minHeight: 220, maxHeight: .infinity)
+                .frame(minHeight: 260, maxHeight: .infinity)
         }
-        .padding(20)
+        .padding(22)
         // Fill the window when there is room, so the log takes the rest; scroll when there is not.
         .frame(minHeight: geo.size.height, alignment: .top)
         }
         }
         .onAppear { if logService.isEmpty { logService = app.services.last?.id ?? "" } }
+    }
+
+    var header: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(app.name).font(.title.weight(.semibold))
+                    if let b = app.branch {
+                        Label(b, systemImage: "arrow.triangle.branch")
+                            .font(.system(.callout, design: .monospaced))
+                            .padding(.horizontal, 9).padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text(shortPath(app.expandedFolder)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                if !app.notes.isEmpty {
+                    Text(app.notes).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+                }
+            }
+            Spacer()
+            HStack(spacing: 14) {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.expandedFolder)]) } label: { Label("Finder", systemImage: "folder") }
+                Button {
+                    NSWorkspace.shared.open([URL(fileURLWithPath: app.expandedFolder)], withApplicationAt: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"), configuration: NSWorkspace.OpenConfiguration())
+                } label: { Label("Terminal", systemImage: "terminal") }
+                Button(action: edit) { Label(app.isWorktree ? "Edit \(app.name)" : "Edit", systemImage: "slider.horizontal.3") }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder func actions(_ sum: Summary) -> some View {
+        HStack(spacing: 8) {
+            if sum.busy {
+                ProgressView().controlSize(.small)
+                Text("Working…").foregroundStyle(.secondary)
+            } else {
+                let startFirst = sum.running < sum.total
+                if startFirst {
+                    Button { Task { await c.startAll(app) } } label: { Label(sum.running == 0 ? "Start" : "Start the rest", systemImage: "play.fill") }
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
+                }
+                if sum.running > 0, let u = c.openURL(app) {
+                    let open = Button { NSWorkspace.shared.open(u) } label: { Label("Open localhost:" + String(u.port ?? 0), systemImage: "safari") }
+                        .keyboardShortcut("o", modifiers: .command)
+                    if startFirst { open } else { open.buttonStyle(.borderedProminent) }
+                }
+                if sum.running > 0 {
+                    Button { Task { await c.stopAll(app) } } label: { Label(sum.total == 1 ? "Stop" : "Stop all", systemImage: "stop.fill") }
+                        .keyboardShortcut(".", modifiers: .command)
+                    Button { Task { await c.stopAll(app); await c.startAll(app, open: false) } } label: { Label(sum.total == 1 ? "Restart" : "Restart all", systemImage: "arrow.clockwise") }
+                }
+            }
+        }
+        .controlSize(.large)
+    }
+}
+
+/// On a worktree: the main checkout's containers it shares, their state, and a way to start them.
+struct SharedLine: View {
+    @EnvironmentObject var c: Controller
+    let parent: AppEntry
+
+    var body: some View {
+        ForEach(parent.services.filter { !$0.runsPerWorktree }) { s in
+            let st = c.state(parent, s)
+            HStack(spacing: 8) {
+                Dot(color: color(st))
+                (Text("Shares ") + Text(s.name).foregroundColor(.primary) + Text(" with \(parent.name)’s main checkout · ")
+                    + Text(st.phase == .running ? "running" : st.phase == .stopped ? "stopped" : "working…"))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if st.phase == .stopped {
+                    Button { Task { await c.start(parent, s) } } label: { Label("Start \(s.name)", systemImage: "play.fill") }
+                        .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }
     }
 }
 
@@ -829,6 +983,7 @@ struct ServiceRow: View {
     @EnvironmentObject var c: Controller
     let app: AppEntry
     let service: Service
+    let logSelected: Bool
     let showLog: () -> Void
 
     var body: some View {
@@ -838,30 +993,45 @@ struct ServiceRow: View {
                 Dot(color: color(st))
                 Text(service.name).font(.headline)
                 Text(service.kind == .containers ? "containers" : "process")
-                    .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Color.secondary.opacity(0.12), in: Capsule())
                 Text(statusLine(st)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                Button("Log", action: showLog).controlSize(.small)
+                Button(action: showLog) { Label("Log", systemImage: "text.alignleft") }
+                    .tint(logSelected ? .accentColor : nil)
                 switch st.phase {
                 case .running:
-                    Button("Restart") { Task { await c.restart(app, service) } }.controlSize(.small)
-                    Button("Stop") { Task { await c.stop(app, service) } }.controlSize(.small)
+                    Button { Task { await c.restart(app, service) } } label: { Label("Restart", systemImage: "arrow.clockwise") }
+                    Button { Task { await c.stop(app, service) } } label: { Label("Stop", systemImage: "stop.fill") }
                 case .stopped:
-                    Button("Start") { Task { await c.start(app, service) } }.controlSize(.small)
+                    Button { Task { await c.start(app, service) } } label: { Label("Start", systemImage: "play.fill") }
                 case .starting, .stopping:
                     ProgressView().controlSize(.small)
                 }
             }
-            PortChips(declared: service.ports, live: st.ports)
+            .controlSize(.small)
+            if app.isWorktree {
+                let main = c.parent(of: app)?.services.first { $0.id == service.id }?.ports ?? []
+                PortChips(declared: guessPorts(live: st.ports, declared: main), live: st.ports)
+            } else {
+                PortChips(declared: service.ports, live: st.ports)
+            }
             Text(service.command).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1)
-            ForEach(st.conflicts, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange) }
-            if let e = st.error { Label(e, systemImage: "exclamationmark.octagon").font(.callout).foregroundStyle(.red) }
+            if st.phase == .stopped, !st.conflicts.isEmpty {
+                HStack(spacing: 8) {
+                    Label(st.conflicts.joined(separator: " "), systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    if let h = st.conflictPorts.first.flatMap({ c.holder(of: $0) }) {
+                        Button("Stop \(label(h.app))’s \(h.service.name), then start") { Task { await c.freeAndStart(app, service) } }
+                            .controlSize(.small)
+                    }
+                }
+                .font(.callout)
+            }
+            if let e = st.error { Label(e, systemImage: "exclamationmark.octagon.fill").font(.callout).foregroundStyle(.red) }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor)))
     }
 
     func statusLine(_ st: ServiceState) -> String {
@@ -871,7 +1041,7 @@ struct ServiceRow: View {
         case .stopped: return "Stopped"
         case .running:
             var parts: [String] = []
-            if service.kind == .process, let g = st.groups.first { parts.append("PID \(g)" + (st.pids.count > 1 ? " +\(st.pids.count - 1)" : "")) }
+            if service.kind == .process, let g = st.groups.first ?? st.loose.first { parts.append("PID \(g)" + (st.pids.count > 1 ? " +\(st.pids.count - 1)" : "")) }
             if let u = st.uptime { parts.append("up \(durationText(u))") }
             if service.kind == .process && !st.startedHere { parts.append("started outside Switchboard") }
             return parts.joined(separator: " · ")
@@ -892,7 +1062,8 @@ struct PortChips: View {
     }
 
     func chip(_ p: PortSpec, on: Bool) -> some View {
-        Button {
+        let can = on || !p.http
+        return Button {
             if p.http { NSWorkspace.shared.open(url(p)) }
             else {
                 NSPasteboard.general.clearContents()
@@ -903,73 +1074,296 @@ struct PortChips: View {
                 Circle().fill(on ? Color.green : Color.secondary.opacity(0.35)).frame(width: 6, height: 6)
                 Text(p.label).foregroundStyle(.primary)
                 Text(":" + String(p.port)).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
-                Image(systemName: p.http ? "arrow.up.right" : "doc.on.doc").font(.caption2).foregroundStyle(.secondary)
+                if can {
+                    Label(p.http ? "Open" : "Copy", systemImage: p.http ? "arrow.up.right.square" : "doc.on.doc")
+                        .foregroundStyle(Color.accentColor)
+                }
             }
             .font(.callout)
             .padding(.horizontal, 9).padding(.vertical, 4)
             .background(on ? Color.green.opacity(0.10) : Color.secondary.opacity(0.08), in: Capsule())
         }
         .buttonStyle(.plain)
-        .help(p.http ? "Open \(url(p).absoluteString)" : "Copy localhost:\(p.port)")
-        .disabled(!on && p.http)
+        .help(p.http ? (on ? "Open \(url(p).absoluteString)" : "Starts with the service") : "Copy localhost:\(p.port)")
+        .disabled(!can)
     }
 }
 
+// MARK: Log
+
 let ansi = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]|\u{1B}\\][^\u{07}]*\u{07}|\r")
+let errorPattern = try! NSRegularExpression(pattern: #"\b(ERROR|Error:|ERR!|ERR_[A-Z_]+|[A-Za-z]*Error\b|Exception|FATAL|panic:|EADDRINUSE)"#)
+let prefixPattern = try! NSRegularExpression(pattern: #"^(@[\w.-]+/([\w.-]+):[\w.-]+:)"#)
+
+struct LogLine: Identifiable {
+    let id: Int
+    let text: String
+    let error: Bool
+    let separator: Bool
+    let errorStart: Bool
+}
+
+func parseLog(_ text: String) -> [LogLine] {
+    var out: [LogLine] = []
+    var prevError = false
+    for (i, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).suffix(1500).enumerated() {
+        let t = String(raw)
+        let sep = t.hasPrefix("== ")
+        // A line that says error, and the indented lines that continue it (a stack or a { ... }).
+        let says = !sep && errorPattern.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
+        let continues = prevError && !sep && (t.dropFirst(t.firstIndex(of: ":").map { t.distance(from: t.startIndex, to: $0) + 1 } ?? 0).hasPrefix(" ") || t.hasPrefix(" ") || t.hasPrefix("\t") || t.hasSuffix("}"))
+        let err = says || (continues && !t.trimmingCharacters(in: .whitespaces).isEmpty)
+        out.append(LogLine(id: i, text: t, error: err, separator: sep, errorStart: err && !prevError))
+        prevError = err
+    }
+    return out
+}
+
+/// "@hub/web:dev:" in blue, "@hub/api:dev:" in purple, like turbo's own colours.
+func prefixColor(_ pkg: String) -> Color {
+    pkg.contains("web") ? .blue : pkg.contains("api") ? .purple : pkg.contains("browser") ? .teal : .brown
+}
 
 struct LogPanel: View {
+    @EnvironmentObject var c: Controller
     let app: AppEntry
     @Binding var selected: String
     @State private var text = ""
+    @State private var lines: [LogLine] = []
+    @State private var errIndex = 0
     let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    var service: Service? { app.services.first { $0.id == selected } ?? app.services.first }
+    var service: Service? { app.services.first { $0.id == selected } ?? app.services.last }
 
     func load() {
-        guard let s = service, let h = try? FileHandle(forReadingFrom: app.logURL(s)) else { text = ""; return }
+        guard let s = service, let h = try? FileHandle(forReadingFrom: app.logURL(s)) else { text = ""; lines = []; return }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
-        try? h.seek(toOffset: size > 96_000 ? size - 96_000 : 0)
+        try? h.seek(toOffset: size > 160_000 ? size - 160_000 : 0)
         let raw = String(decoding: (try? h.readToEnd()) ?? Data(), as: UTF8.self)
         let clean = ansi.stringByReplacingMatches(in: raw, range: NSRange(raw.startIndex..., in: raw), withTemplate: "")
-        if clean != text { text = clean }
+        if clean != text { text = clean; lines = parseLog(clean) }
+    }
+
+    func errorCount(_ s: Service) -> Int {
+        s.id == service?.id ? lines.filter(\.errorStart).count : 0
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Output").font(.headline)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
                 if app.services.count > 1 {
-                    Picker("", selection: $selected) {
-                        ForEach(app.services) { Text($0.name).tag($0.id) }
+                    Picker("Service log", selection: $selected) {
+                        ForEach(app.services) { s in Text(s.name).tag(s.id) }
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
+                } else if let s = service {
+                    Text(s.name).font(.headline)
                 }
                 Spacer()
+                let starts = lines.filter(\.errorStart)
                 if let s = service {
-                    Button("Open log file") { NSWorkspace.shared.open(app.logURL(s)) }.controlSize(.small)
-                    Button("Clear") { try? Data().write(to: app.logURL(s)); load() }.controlSize(.small)
+                    if !starts.isEmpty {
+                        Button { errIndex += 1 } label: {
+                            Label("Show \(starts.count) error\(starts.count == 1 ? "" : "s")", systemImage: "exclamationmark.octagon")
+                        }
+                        .foregroundStyle(.red)
+                    }
+                    Button { NSWorkspace.shared.open(app.logURL(s)) } label: { Label("Open log file", systemImage: "arrow.up.forward.square") }
+                    Button { try? Data().write(to: app.logURL(s)); load() } label: { Label("Clear", systemImage: "trash") }
                 }
             }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+
+            Divider()
+
+            if let s = service, c.state(app, s).phase == .running, !c.state(app, s).startedHere, s.kind == .process {
+                HStack(spacing: 10) {
+                    Image(systemName: "terminal").foregroundStyle(.secondary)
+                    Text("Started outside Switchboard, so its output goes to that terminal. Restart it here to see its log from now on.")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button { Task { await c.restart(app, s) } } label: { Label("Restart here to see its log", systemImage: "arrow.clockwise") }
+                        .controlSize(.small)
+                }
+                .font(.callout)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(Color.secondary.opacity(0.06))
+                Divider()
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(text.isEmpty ? "No output yet. Output appears here for services started from Switchboard." : text)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(text.isEmpty ? .secondary : .primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if lines.isEmpty || text.isEmpty {
+                        Text("No output yet. Output appears here for services started from Switchboard.")
+                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(lines) { l in line(l).id(l.id) }
+                        }
                         .textSelection(.enabled)
-                        .padding(10)
+                        .padding(.vertical, 8)
+                    }
                     Color.clear.frame(height: 1).id("end")
                 }
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor)))
                 .onChange(of: text) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                .onChange(of: selected) { _, _ in load() }
+                .onChange(of: selected) { _, _ in errIndex = 0; load() }
+                .onChange(of: errIndex) { _, n in
+                    let starts = lines.filter(\.errorStart)
+                    guard !starts.isEmpty else { return }
+                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(starts[(n - 1) % starts.count].id, anchor: .center) }
+                }
             }
         }
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor)))
         .onAppear(perform: load)
         .onReceive(tick) { _ in load() }
+    }
+
+    @ViewBuilder func line(_ l: LogLine) -> some View {
+        let font = Font.system(size: 11.5, design: .monospaced)
+        Group {
+            if l.separator {
+                Text(l.text).font(font.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 6)
+            } else if !l.error, let m = prefixPattern.firstMatch(in: l.text, range: NSRange(l.text.startIndex..., in: l.text)),
+                      let r = Range(m.range(at: 1), in: l.text), let pkg = Range(m.range(at: 2), in: l.text) {
+                Text(l.text[r]).foregroundColor(prefixColor(String(l.text[pkg]))) + Text(l.text[r.upperBound...])
+            } else {
+                Text(l.text.isEmpty ? " " : l.text).foregroundStyle(l.error ? Color.red : Color.primary)
+            }
+        }
+        .font(font)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 1)
+        .background(l.error ? Color.red.opacity(0.08) : Color.clear)
+        .overlay(alignment: .leading) { if l.error { Rectangle().fill(Color.red).frame(width: 2) } }
+    }
+}
+
+// MARK: Add project
+
+/// Adding a project: a folder, a name, and its first service. More services and settings are
+/// added later with Edit, as JSON.
+struct AddView: View {
+    @EnvironmentObject var c: Controller
+    @State private var folder = ""
+    @State private var name = ""
+    @State private var autoName = true
+    @State private var notes = ""
+    @State private var serviceName = "Dev server"
+    @State private var kind: ServiceKind = .process
+    @State private var command = ""
+    @State private var port = "3000"
+    @State private var portLabel = "Web"
+    @State private var http = true
+
+    var missing: String? {
+        if folder.isEmpty { return "Choose a folder to add the project." }
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { return "Give the project a name." }
+        if command.trimmingCharacters(in: .whitespaces).isEmpty { return "Add the command that starts the service." }
+        return nil
+    }
+
+    var portHint: (String, Bool)? {
+        guard let p = Int(port) else { return nil }
+        if let h = c.holder(of: p) { return ("Port \(p) is in use by \(label(h.app)) right now.", true) }
+        let sharers = c.apps.filter { $0.services.contains { $0.ports.contains { $0.port == p } } }.map(\.name)
+        if !sharers.isEmpty { return ("\(sharers.joined(separator: " and ")) also use\(sharers.count > 1 ? "" : "s") port \(p); only one can run at a time.", false) }
+        return nil
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Add project").font(.title.weight(.semibold))
+                Form {
+                    Section("Project") {
+                        LabeledContent("Folder") {
+                            HStack {
+                                if !folder.isEmpty { Text(shortPath(folder)).font(.system(.body, design: .monospaced)).lineLimit(1).truncationMode(.middle) }
+                                Button(folder.isEmpty ? "Choose folder…" : "Change…", action: chooseFolder)
+                            }
+                        }
+                        TextField("Name", text: $name, prompt: Text("My project"))
+                            .onChange(of: name) { _, v in if v != suggested { autoName = false } }
+                        TextField("Notes", text: $notes, prompt: Text("Optional"))
+                    }
+                    Section {
+                        TextField("Name", text: $serviceName)
+                        Picker("Kind", selection: $kind) {
+                            Text("Process").tag(ServiceKind.process)
+                            Text("Containers").tag(ServiceKind.containers)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: kind) { _, k in
+                            if k == .containers && serviceName == "Dev server" { serviceName = "Containers" }
+                            if k == .process && serviceName == "Containers" { serviceName = "Dev server" }
+                        }
+                        TextField("Command", text: $command, prompt: Text(kind == .containers ? "podman compose up -d --wait" : "exec pnpm dev"))
+                            .font(.system(.body, design: .monospaced))
+                        HStack {
+                            TextField("Port", text: $port).frame(maxWidth: 140)
+                            TextField("Label", text: $portLabel, prompt: Text("Label")).labelsHidden()
+                            Toggle("Opens in the browser", isOn: $http)
+                        }
+                        if let (hint, warn) = portHint {
+                            Text(hint).font(.callout).foregroundStyle(warn ? .orange : .secondary)
+                        }
+                    } header: {
+                        Text("Service")
+                    } footer: {
+                        Text("Runs in a login shell inside the folder. Start it with exec so Stop reaches the server. Git worktrees of the folder show up under it by themselves.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .formStyle(.grouped)
+                .scrollDisabled(true)
+
+                HStack {
+                    if let m = missing { Text(m).foregroundStyle(.secondary) }
+                    Spacer()
+                    Button("Cancel") { c.selection = c.apps.first?.id }.keyboardShortcut(.cancelAction)
+                    Button("Add project", action: add).buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(missing != nil)
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: 720, alignment: .leading)
+        }
+    }
+
+    var suggested: String {
+        let base = (folder as NSString).lastPathComponent.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
+        return base.prefix(1).uppercased() + base.dropFirst()
+    }
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Choose"
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        folder = u.path
+        if autoName || name.isEmpty { name = suggested; autoName = true }
+    }
+
+    func add() {
+        guard missing == nil else { return }
+        var id = name.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if id.isEmpty { id = "project" }
+        while c.apps.contains(where: { $0.id == id }) { id += "-2" }
+        let p = Int(port)
+        let service = Service(id: "dev", name: serviceName.isEmpty ? "Service" : serviceName, kind: kind, command: command,
+                              stopCommand: kind == .containers ? "podman compose stop" : nil,
+                              ports: p.map { [PortSpec(port: $0, label: portLabel.isEmpty ? "Port" : portLabel, http: http)] } ?? [])
+        let entry = AppEntry(id: id, name: name, folder: shortPath(folder), notes: notes, openPort: http ? p : nil, services: [service])
+        c.replace(nil, with: entry)
     }
 }
 
@@ -1045,18 +1439,25 @@ struct MenuContent: View {
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
-        ForEach(c.apps) { a in
+        ForEach(c.entries.filter { !$0.isWorktree || c.summary($0).running > 0 }) { a in
             let sum = c.summary(a)
             Menu {
                 if sum.running < sum.total { Button(sum.running == 0 ? "Start" : "Start the rest") { Task { await c.startAll(a) } } }
                 if sum.running > 0 { Button("Stop all") { Task { await c.stopAll(a) } } }
-                let live = a.services.flatMap { s in s.ports.filter { $0.http && c.state(a, s).ports.contains($0.port) } }
+                let live = a.services.flatMap { s -> [PortSpec] in
+                    let st = c.state(a, s)
+                    if a.isWorktree {
+                        let main = c.parent(of: a)?.services.first { $0.id == s.id }?.ports ?? []
+                        return guessPorts(live: st.ports, declared: main).filter { $0.http && $0.label != "found" }
+                    }
+                    return s.ports.filter { $0.http && st.ports.contains($0.port) }
+                }
                 if !live.isEmpty {
                     Divider()
                     ForEach(live, id: \.port) { p in Button("Open \(p.label)  :" + String(p.port)) { NSWorkspace.shared.open(url(p)) } }
                 }
             } label: {
-                Text("\(sum.running == 0 ? "○" : sum.running == sum.total ? "●" : "◐")  \(a.name)")
+                Text("\(sum.running == 0 ? "○" : sum.running == sum.total ? "●" : "◐")  \(a.name)\(a.branch.map { " · \($0)" } ?? "")")
             }
         }
         Divider()
